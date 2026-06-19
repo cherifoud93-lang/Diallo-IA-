@@ -299,6 +299,183 @@ function listRoomTypes() {
   }
 }
 
+// ============================================
+// DASHBOARD : état de toutes les chambres "aujourd'hui"
+// Pour chaque chambre physique : libre / occupée / arrivée aujourd'hui / départ aujourd'hui
+// ============================================
+function getRoomsBoard(referenceDate) {
+  const db = getDb();
+  try {
+    const today = referenceDate || new Date().toISOString().slice(0, 10);
+
+    const rooms = db.prepare(`
+      SELECT r.id, r.room_number, r.floor, r.is_pmr_adapted, rt.id as room_type_id, rt.name as room_type_name
+      FROM rooms r
+      JOIN room_types rt ON r.room_type_id = rt.id
+      WHERE r.is_active = 1
+      ORDER BY rt.id, r.room_number
+    `).all();
+
+    // Réservations actives qui concernent "aujourd'hui" ou le futur proche
+    const activeReservations = db.prepare(`
+      SELECT res.*, rt.name as room_type_name
+      FROM reservations res
+      JOIN room_types rt ON res.room_type_id = rt.id
+      WHERE res.status IN ('confirmed', 'pending_payment')
+      AND date(res.check_out_date) >= date(?)
+    `).all(today);
+
+    const resByRoom = {};
+    for (const r of activeReservations) {
+      if (!resByRoom[r.room_id]) resByRoom[r.room_id] = [];
+      resByRoom[r.room_id].push(r);
+    }
+
+    const board = rooms.map(room => {
+      const reservations = resByRoom[room.id] || [];
+      const current = reservations.find(r => r.check_in_date <= today && r.check_out_date > today);
+      const arrivingToday = reservations.find(r => r.check_in_date === today);
+      const departingToday = reservations.find(r => r.check_out_date === today);
+
+      let status = 'available';
+      let activeReservation = null;
+
+      if (current) {
+        status = current.status === 'confirmed' ? 'occupied' : 'reserved_unpaid';
+        activeReservation = current;
+      } else if (arrivingToday) {
+        status = arrivingToday.status === 'confirmed' ? 'arriving_today' : 'reserved_unpaid';
+        activeReservation = arrivingToday;
+      }
+
+      return {
+        room_id: room.id,
+        room_number: room.room_number,
+        floor: room.floor,
+        is_pmr_adapted: !!room.is_pmr_adapted,
+        room_type_id: room.room_type_id,
+        room_type_name: room.room_type_name,
+        status,
+        departing_today: !!departingToday,
+        reservation: activeReservation ? {
+          id: activeReservation.id,
+          guest_name: activeReservation.guest_name,
+          guest_phone: activeReservation.guest_phone,
+          check_in_date: activeReservation.check_in_date,
+          check_out_date: activeReservation.check_out_date,
+          status: activeReservation.status,
+          total_price: activeReservation.total_price,
+          deposit_amount: activeReservation.deposit_amount,
+          deposit_paid: !!activeReservation.deposit_paid
+        } : null
+      };
+    });
+
+    const summary = {
+      total: board.length,
+      available: board.filter(r => r.status === 'available').length,
+      occupied: board.filter(r => r.status === 'occupied').length,
+      reserved_unpaid: board.filter(r => r.status === 'reserved_unpaid').length,
+      arriving_today: board.filter(r => r.status === 'arriving_today').length,
+      departing_today: board.filter(r => r.departing_today).length
+    };
+
+    return { date: today, summary, rooms: board };
+  } finally {
+    db.close();
+  }
+}
+
+// ============================================
+// STATISTIQUES BUSINESS pour le tableau de bord patron
+// ============================================
+function getBusinessStats(periodDays = 30) {
+  const db = getDb();
+  try {
+    const sinceDate = new Date();
+    sinceDate.setDate(sinceDate.getDate() - periodDays);
+    const sinceStr = sinceDate.toISOString().slice(0, 10);
+    const today = new Date().toISOString().slice(0, 10);
+
+    const totalRooms = db.prepare(`SELECT COUNT(*) as cnt FROM rooms WHERE is_active = 1`).get().cnt;
+    const occupiedToday = db.prepare(`
+      SELECT COUNT(DISTINCT room_id) as cnt FROM reservations
+      WHERE status = 'confirmed'
+      AND date(check_in_date) <= date(?)
+      AND date(check_out_date) > date(?)
+    `).get(today, today).cnt;
+
+    const revenueRow = db.prepare(`
+      SELECT COALESCE(SUM(deposit_amount), 0) as deposits_collected,
+             COALESCE(SUM(total_price), 0) as total_booked_value,
+             COUNT(*) as nb_reservations
+      FROM reservations
+      WHERE status = 'confirmed'
+      AND date(created_at) >= date(?)
+    `).get(sinceStr);
+
+    const pendingPayments = db.prepare(`
+      SELECT COUNT(*) as cnt, COALESCE(SUM(deposit_amount), 0) as total_pending
+      FROM reservations
+      WHERE status = 'pending_payment'
+    `).get();
+
+    const byRoomType = db.prepare(`
+      SELECT rt.name, COUNT(*) as nb_reservations, COALESCE(SUM(res.total_price), 0) as revenue
+      FROM reservations res
+      JOIN room_types rt ON res.room_type_id = rt.id
+      WHERE res.status = 'confirmed'
+      AND date(res.created_at) >= date(?)
+      GROUP BY rt.id
+      ORDER BY revenue DESC
+    `).all(sinceStr);
+
+    const upcoming = db.prepare(`
+      SELECT res.check_in_date, res.check_out_date, res.guest_name, res.guest_phone, rt.name as room_type_name, rm.room_number
+      FROM reservations res
+      JOIN room_types rt ON res.room_type_id = rt.id
+      JOIN rooms rm ON res.room_id = rm.id
+      WHERE res.status = 'confirmed'
+      AND (date(res.check_in_date) BETWEEN date(?) AND date(?, '+7 days')
+        OR date(res.check_out_date) BETWEEN date(?) AND date(?, '+7 days'))
+      ORDER BY res.check_in_date ASC
+    `).all(today, today, today, today);
+
+    const cancellations = db.prepare(`
+      SELECT COUNT(*) as cnt, COALESCE(SUM(total_price), 0) as lost_value
+      FROM reservations
+      WHERE status = 'cancelled'
+      AND date(cancelled_at) >= date(?)
+    `).get(sinceStr);
+
+    return {
+      period_days: periodDays,
+      occupancy: {
+        total_rooms: totalRooms,
+        occupied_today: occupiedToday,
+        occupancy_rate: totalRooms > 0 ? Math.round((occupiedToday / totalRooms) * 1000) / 10 : 0
+      },
+      revenue: {
+        deposits_collected: revenueRow.deposits_collected,
+        total_booked_value: revenueRow.total_booked_value,
+        nb_confirmed_reservations: revenueRow.nb_reservations
+      },
+      pending_payments: {
+        count: pendingPayments.cnt,
+        total_amount_pending: pendingPayments.total_pending
+      },
+      by_room_type: byRoomType,
+      upcoming_arrivals_departures: upcoming,
+      cancellations: {
+        count: cancellations.cnt,
+        lost_value: cancellations.lost_value
+      }
+    };
+  } finally {
+    db.close();
+  }
+}
+
 module.exports = {
   getAvailability,
   createReservation,
@@ -308,5 +485,7 @@ module.exports = {
   findReservationsByPhone,
   listRoomTypes,
   calculateStayPrice,
+  getRoomsBoard,
+  getBusinessStats,
   getDb
 };

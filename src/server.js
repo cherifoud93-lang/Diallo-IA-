@@ -5,6 +5,7 @@
 require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
+const path = require('path');
 const hotelService = require('./hotelService');
 const cinetpay = require('./cinetpay');
 
@@ -14,6 +15,7 @@ app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.SYSTEM_API_KEY; // clé que n8n devra envoyer dans le header
+const DASHBOARD_PASSWORD = process.env.DASHBOARD_PASSWORD || 'change-moi'; // mot de passe d'accès au tableau de bord patron
 
 // ============================================
 // MIDDLEWARE : authentification simple par clé API
@@ -233,6 +235,147 @@ app.get('/api/reservations', requireApiKey, (req, res) => {
 app.post('/api/reservations/:id/cancel', requireApiKey, (req, res) => {
   try {
     const result = hotelService.cancelReservation(req.params.id, req.body.reason);
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ============================================
+// MIDDLEWARE dashboard : authentification par mot de passe simple
+// (utilisé par l'interface web, pas par n8n)
+// Le mot de passe est envoyé soit en query ?password=xxx soit en header x-dashboard-password
+// ============================================
+function requireDashboardPassword(req, res, next) {
+  const provided = req.query.password || req.header('x-dashboard-password');
+  if (provided !== DASHBOARD_PASSWORD) {
+    return res.status(401).json({ error: 'Mot de passe du tableau de bord invalide.' });
+  }
+  next();
+}
+
+// Servir les fichiers statiques (logo, etc.)
+app.use('/public', express.static(path.join(__dirname, '..', 'public')));
+
+// ============================================
+// Page du tableau de bord (HTML servi directement)
+// ============================================
+app.get('/dashboard', (req, res) => {
+  res.sendFile(path.join(__dirname, '..', 'public', 'dashboard.html'));
+});
+
+// ============================================
+// GET /api/dashboard/board?date=2026-06-19&password=xxx
+// État en temps réel de toutes les chambres (pour le tableau de bord visuel)
+// ============================================
+app.get('/api/dashboard/board', requireDashboardPassword, (req, res) => {
+  try {
+    const board = hotelService.getRoomsBoard(req.query.date || null);
+    res.json(board);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ============================================
+// GET /api/dashboard/stats?days=30&password=xxx
+// Statistiques business pour le patron (occupation, revenus, à venir...)
+// ============================================
+app.get('/api/dashboard/stats', requireDashboardPassword, (req, res) => {
+  try {
+    const days = req.query.days ? parseInt(req.query.days, 10) : 30;
+    const stats = hotelService.getBusinessStats(days);
+    res.json(stats);
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ============================================
+// GET /api/dashboard/room-types?password=xxx
+// Liste des types de chambres (pour le formulaire de création de réservation du dashboard)
+// ============================================
+app.get('/api/dashboard/room-types', requireDashboardPassword, (req, res) => {
+  try {
+    res.json({ room_types: hotelService.listRoomTypes() });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
+// ============================================
+// POST /api/dashboard/reservations?password=xxx
+// Créer une réservation directement depuis le tableau de bord (avec lien de paiement)
+// ============================================
+app.post('/api/dashboard/reservations', requireDashboardPassword, async (req, res) => {
+  try {
+    const { room_type_id, guest_name, guest_phone, guest_email, check_in, check_out, num_guests, special_requests, generate_payment_link } = req.body;
+
+    if (!room_type_id || !guest_name || !guest_phone || !check_in || !check_out) {
+      return res.status(400).json({
+        error: 'Champs requis manquants : room_type_id, guest_name, guest_phone, check_in, check_out.'
+      });
+    }
+
+    const reservation = hotelService.createReservation({
+      roomTypeId: room_type_id,
+      guestName: guest_name,
+      guestPhone: guest_phone,
+      guestEmail: guest_email,
+      checkIn: check_in,
+      checkOut: check_out,
+      numGuests: num_guests,
+      specialRequests: special_requests,
+      source: 'dashboard'
+    });
+
+    if (generate_payment_link) {
+      try {
+        const payment = await cinetpay.initiatePayment({
+          reservationId: reservation.reservation_id,
+          amount: reservation.deposit_amount,
+          customerName: guest_name,
+          customerPhone: guest_phone,
+          description: `Acompte 30% - ${reservation.room_type} - ${check_in} au ${check_out}`
+        });
+        reservation.payment_url = payment.payment_url;
+        reservation.payment_transaction_id = payment.transaction_id;
+      } catch (payErr) {
+        reservation.payment_link_error = payErr.message;
+      }
+    }
+
+    res.status(201).json(reservation);
+  } catch (err) {
+    if (err.message === 'AUCUNE_CHAMBRE_DISPONIBLE') {
+      return res.status(409).json({ error: 'Aucune chambre de ce type n\'est disponible sur ces dates.' });
+    }
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ============================================
+// POST /api/dashboard/reservations/:id/cancel?password=xxx
+// Annuler une réservation depuis le tableau de bord
+// ============================================
+app.post('/api/dashboard/reservations/:id/cancel', requireDashboardPassword, (req, res) => {
+  try {
+    const result = hotelService.cancelReservation(req.params.id, req.body.reason || 'Annulé depuis le tableau de bord');
+    res.json(result);
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+// ============================================
+// POST /api/dashboard/reservations/:id/confirm-manual?password=xxx
+// Confirmer manuellement une réservation (ex: paiement reçu en espèces à la réception)
+// ============================================
+app.post('/api/dashboard/reservations/:id/confirm-manual', requireDashboardPassword, (req, res) => {
+  try {
+    const reservation = hotelService.getReservation(req.params.id);
+    if (!reservation) return res.status(404).json({ error: 'Réservation introuvable.' });
+    const result = hotelService.confirmDeposit(reservation.id, 'MANUEL-RECEPTION', reservation.deposit_amount);
     res.json(result);
   } catch (err) {
     res.status(400).json({ error: err.message });
