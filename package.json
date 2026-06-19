@@ -1,0 +1,22 @@
+{
+  "name": "hotel-palmier-dor-system",
+  "version": "1.0.0",
+  "description": "Systeme de gestion hoteliere - Hotel Palmier d'Or - Disponibilite, reservations et paiement en temps reel",
+  "main": "src/server.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node src/server.js",
+    "init-db": "node src/initDb.js"
+  },
+  "dependencies": {
+    "express": "^4.19.2",
+    "better-sqlite3": "^11.3.0",
+    "dotenv": "^16.4.5",
+    "cors": "^2.8.5",
+    "uuid": "^9.0.1",
+    "node-fetch": "^2.7.0"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  }
+}
